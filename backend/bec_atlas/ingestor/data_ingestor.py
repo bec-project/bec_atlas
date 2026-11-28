@@ -12,6 +12,7 @@ from pymongo.errors import DocumentTooLarge
 from bec_atlas.ingestor.ingestor_base import IngestorBase
 from bec_atlas.ingestor.ms_teams_ingestor import MSTeamsIngestor
 from bec_atlas.ingestor.scilog_logbook_manager import SciLogLogbookManager
+from bec_atlas.ingestor.scilog_session_scopes import reconcile_session_scilog_logbooks
 from bec_atlas.model.model import ScanStatus, Session
 
 logger = bec_logger.logger
@@ -231,7 +232,7 @@ class DataIngestor(IngestorBase):
             logger.error("Failed to create or retrieve session.")
             return
 
-        if experiment is not None and not session.messaging_services:
+        if experiment is not None:
             try:
                 self._set_scilog_logbook_for_session(session)
             except Exception as e:
@@ -252,9 +253,8 @@ class DataIngestor(IngestorBase):
 
     def _set_scilog_logbook_for_session(self, session: Session):
         """
-        Fetch the available SciLog logbooks from Redis. If a logbook's ownerGroup
-        matches the session's experiment_id, create a SciLog messaging service for the session
-        if one doesn't exist yet.
+        Synchronize named session scopes for all SciLog logbooks writable by the proposal group.
+        Retain the legacy default alias until BEC users have migrated to named scopes.
 
         Args:
             session (Session): The session object.
@@ -268,50 +268,8 @@ class DataIngestor(IngestorBase):
             logger.info(f"[Scilog]: No experiment ID found for session {session.id}.")
             return
 
-        out = self.scilog_manager.fetch_logbooks_for_pgroup(session.experiment_id)
-        if not out:
-            logger.info(f"[Scilog]: No logbooks found for experiment ID {session.experiment_id}.")
-            return
-        target_logbook = out[0]  # Take the first logbook found
-
-        if not target_logbook:
-            logger.info(
-                f"[Scilog]: No target logbook found for experiment ID {session.experiment_id}."
-            )
-            return
-
-        logger.info(
-            f"Setting SciLog messaging service for session {session.id} with logbook {target_logbook.name}"
-        )
-
-        # Create or update the messaging service document
-        messaging_service_data = {
-            "parent_id": session.id,
-            "service_type": "scilog",
-            "scope": "default",
-            "enabled": True,
-            "logbook_id": target_logbook.id,
-            "name": target_logbook.name,
-            "owner_groups": session.owner_groups,
-            "access_groups": session.access_groups,
-        }
-
-        # We check if we already have a scilog messaging service with scope "default" for the session, if so, we skip the update.
-        # If we don't have one, we create it.
-        existing_service = self.datasource.db["messaging_services"].find_one(
-            {"parent_id": session.id, "service_type": "scilog", "scope": "default"}
-        )
-        if existing_service:
-            # Update the name of the logbook in case it has changed
-            if existing_service.get("name") != target_logbook.name:
-                self.datasource.db["messaging_services"].update_one(
-                    {"_id": existing_service["_id"]}, {"$set": {"name": target_logbook.name}}
-                )
-            logger.info(
-                f"SciLog messaging service already exists for session {session.id}, skipping creation."
-            )
-            return
-        self.datasource.db["messaging_services"].insert_one(messaging_service_data)
+        logbooks = self.scilog_manager.fetch_logbooks_for_pgroup(session.experiment_id)
+        reconcile_session_scilog_logbooks(self.datasource.db, session, logbooks)
 
     def handle_feedback(self, feedback: messages.FeedbackMessage):
         """
