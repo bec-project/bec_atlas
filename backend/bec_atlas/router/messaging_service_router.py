@@ -8,9 +8,11 @@ from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 from scilog.models import Logbook
+from starlette.concurrency import run_in_threadpool
 
 from bec_atlas.authentication import convert_to_user, get_current_user
 from bec_atlas.datasources.endpoints import RedisAtlasEndpoints
+from bec_atlas.ingestor.scilog_session_scopes import reconcile_session_scilog_logbooks
 from bec_atlas.model.model import (
     AvailableMessagingServiceInfo,
     AvailableMessagingServiceInfoPartial,
@@ -71,12 +73,51 @@ class MessagingServiceRouter(BaseRouter):
             response_model=None,
         )
         self.router.add_api_route(
+            "/messagingServices/refreshLogbooks",
+            self.refresh_logbooks,
+            methods=["POST"],
+            description="Fetch SciLog logbooks and reconcile shared scopes for a session",
+            response_model=list[AvailableMessagingServiceInfo],
+            response_model_exclude_none=True,
+        )
+        self.router.add_api_route(
             "/messagingServices/availableLogbooks",
             self.available_logbooks,
             methods=["GET"],
             description="Get all available logbooks for the specified experiment",
             response_model=list[Logbook],
             response_model_exclude_none=True,
+        )
+
+    @convert_to_user
+    async def refresh_logbooks(
+        self, session_id: str, current_user: User = Depends(get_current_user)
+    ) -> list[AvailableMessagingServiceInfo]:
+        """Refresh eligible SciLog logbooks and publish the shared session scopes."""
+        return await run_in_threadpool(self._refresh_logbooks, session_id, current_user)
+
+    def _refresh_logbooks(
+        self, session_id: str, current_user: User
+    ) -> list[AvailableMessagingServiceInfo]:
+        if not ObjectId.is_valid(session_id):
+            raise HTTPException(status_code=400, detail="Invalid session ID")
+        query = self.db.add_user_filter(current_user, {"_id": ObjectId(session_id)}, operation="w")
+        session = self.db.find_one("sessions", query, Session)
+        if session is None:
+            raise HTTPException(status_code=404, detail="Session not found or user cannot edit it")
+        if not session.experiment_id:
+            raise HTTPException(status_code=400, detail="Session has no experiment")
+        try:
+            logbooks = self.scilog.fetch_logbooks_for_pgroup(session.experiment_id)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail="Failed to fetch SciLog logbooks") from exc
+        reconcile_session_scilog_logbooks(self.db.db, session, logbooks)
+        self._update_deployment_info(session.deployment_id)
+        return self.db.find(
+            "messaging_services",
+            {"parent_id": session.id, "service_type": "scilog"},
+            None,
+            sort=[("scope", 1), ("_id", 1)],
         )
 
     @convert_to_user
@@ -153,6 +194,13 @@ class MessagingServiceRouter(BaseRouter):
                     detail="Neither session nor deployment found with the provided parent ID or user does not have access",
                 )
 
+        if messaging_service.service_type == "scilog" and is_session:
+            self._require_session_write_access(parent, current_user)
+            self._validate_scilog_scope(messaging_service.scope)
+            await run_in_threadpool(
+                self._validate_scilog_logbook, parent, messaging_service.logbook_id
+            )
+
         messaging_service.owner_groups = parent.owner_groups
         messaging_service.access_groups = parent.access_groups
 
@@ -224,15 +272,44 @@ class MessagingServiceRouter(BaseRouter):
         if not update_data:
             raise HTTPException(status_code=400, detail="No valid fields to update")
 
+        if "scilog" in (existing_service.get("service_type"), update_data.get("service_type")):
+            session = self.db.find_one(
+                "sessions", {"_id": ObjectId(existing_service["parent_id"])}, Session
+            )
+            if session is not None:
+                self._require_session_write_access(session, current_user)
+                if "scope" in update_data:
+                    self._validate_scilog_scope(update_data["scope"])
+                    self._protect_legacy_default_scope(existing_service, update_data["scope"])
+                if (
+                    "service_type" in update_data
+                    and update_data["service_type"] != existing_service["service_type"]
+                ):
+                    raise HTTPException(status_code=400, detail="Cannot change SciLog service type")
+                if "logbook_id" in update_data or update_data.get("enabled") is True:
+                    await run_in_threadpool(
+                        self._validate_scilog_logbook,
+                        session,
+                        update_data.get("logbook_id", existing_service.get("logbook_id")),
+                    )
+                if "enabled" in update_data:
+                    # An explicit user choice supersedes automatic eligibility recovery.
+                    update_data["scilog_unavailable"] = False
+
         # Perform the update
-        updated_service = self.db.patch(
-            collection="messaging_services",
-            id=ObjectId(messaging_service_id),
-            update=update_data,
-            dtype=None,
-            user=current_user,
-            return_document=True,
-        )
+        try:
+            updated_service = self.db.patch(
+                collection="messaging_services",
+                id=ObjectId(messaging_service_id),
+                update=update_data,
+                dtype=None,
+                user=current_user,
+                return_document=True,
+            )
+        except pymongo.errors.DuplicateKeyError as exc:
+            raise HTTPException(
+                status_code=409, detail="Scope already exists for this session"
+            ) from exc
 
         if not updated_service:
             raise HTTPException(
@@ -252,6 +329,40 @@ class MessagingServiceRouter(BaseRouter):
 
         self._update_deployment_info(deployment_id)
         return updated_service
+
+    def _require_session_write_access(self, session: Session, current_user: User) -> None:
+        query = self.db.add_user_filter(current_user, {"_id": session.id}, operation="w")
+        if self.db.find_one("sessions", query, None) is None:
+            raise HTTPException(status_code=404, detail="Session not found or user cannot edit it")
+
+    @staticmethod
+    def _validate_scilog_scope(scope: str | None) -> None:
+        if not isinstance(scope, str) or not scope.strip() or scope != scope.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="Scope must be a nonblank name without surrounding whitespace",
+            )
+
+    @staticmethod
+    def _protect_legacy_default_scope(service: dict, scope: str) -> None:
+        # MIGRATION COMPATIBILITY: remove after clients stop addressing scope="default".
+        if service.get("scope") == "default" and scope != "default":
+            raise HTTPException(
+                status_code=409,
+                detail="The legacy default scope must be preserved during migration",
+            )
+
+    def _validate_scilog_logbook(self, session: Session, logbook_id: str | None) -> None:
+        if not session.experiment_id:
+            raise HTTPException(status_code=400, detail="Session has no experiment")
+        try:
+            logbooks = self.scilog.fetch_logbooks_for_pgroup(session.experiment_id)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail="Failed to fetch SciLog logbooks") from exc
+        if logbook_id not in {logbook.id for logbook in logbooks}:
+            raise HTTPException(
+                status_code=400, detail="Logbook is not eligible for this experiment"
+            )
 
     @convert_to_user
     async def messaging_services_delete(

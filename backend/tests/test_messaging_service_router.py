@@ -281,3 +281,255 @@ def test_update_partial_fields(logged_in_client):
     # Verify only scope changed
     assert updated_service["scope"] == "partially_updated_scope"
     assert updated_service.get("group_id") == original_group_id  # Should remain unchanged
+
+
+@pytest.mark.timeout(60)
+def test_refresh_logbooks(logged_in_client, backend, monkeypatch):
+    from types import SimpleNamespace
+
+    _, app = backend
+    db = app.datasources.mongodb.db
+    session_id = ObjectId("6792392e3e28ff5364050c85")
+    db.sessions.update_one({"_id": session_id}, {"$set": {"experiment_id": "p12345"}})
+    calls = []
+    published = []
+    monkeypatch.setattr(app.messaging_service_router, "_update_deployment_info", published.append)
+
+    def fetch(pgroup):
+        calls.append(pgroup)
+        return [
+            SimpleNamespace(id="log1", name="Alignment"),
+            SimpleNamespace(id="log2", name="Operations"),
+        ]
+
+    monkeypatch.setattr(app.datasources.scilog, "fetch_logbooks_for_pgroup", fetch)
+    response = logged_in_client.post(
+        "/api/v1/messagingServices/refreshLogbooks", params={"session_id": str(session_id)}
+    )
+    assert response.status_code == 200, response.text
+    services = response.json()
+    assert {s["logbook_id"] for s in services} == {"log1", "log2"}
+    assert calls == ["p12345"]
+    assert published == [ObjectId("678aa8d4875568640bd92176")]
+    assert len({s["scope"] for s in services}) == len(services)
+
+
+@pytest.mark.timeout(60)
+def test_refresh_logbooks_fetch_failure_preserves_services(logged_in_client, backend, monkeypatch):
+    _, app = backend
+    db = app.datasources.mongodb.db
+    session_id = ObjectId("6792392e3e28ff5364050c85")
+    db.sessions.update_one({"_id": session_id}, {"$set": {"experiment_id": "p12345"}})
+    before = list(db.messaging_services.find())
+
+    def fail(pgroup):
+        raise RuntimeError("SciLog unavailable")
+
+    monkeypatch.setattr(app.datasources.scilog, "fetch_logbooks_for_pgroup", fail)
+    response = logged_in_client.post(
+        "/api/v1/messagingServices/refreshLogbooks", params={"session_id": str(session_id)}
+    )
+    assert response.status_code == 502
+    assert list(db.messaging_services.find()) == before
+
+
+@pytest.mark.parametrize(
+    "session_id, status",
+    [("invalid", 400), (str(ObjectId()), 404), ("6792392e3e28ff5364050c85", 400)],
+)
+def test_refresh_logbooks_invalid_session(logged_in_client, session_id, status):
+    response = logged_in_client.post(
+        "/api/v1/messagingServices/refreshLogbooks", params={"session_id": session_id}
+    )
+    assert response.status_code == status
+
+
+def test_refresh_logbooks_requires_login(backend):
+    client, _ = backend
+    response = client.post(
+        "/api/v1/messagingServices/refreshLogbooks",
+        params={"session_id": "6792392e3e28ff5364050c85"},
+    )
+    assert response.status_code == 401
+
+
+def test_refresh_logbooks_rejects_read_only_session(logged_in_client, backend, monkeypatch):
+    _, app = backend
+    user = app.datasources.mongodb.get_user_by_email("admin@bec_atlas.ch")
+    user.username = "reader"
+    user.groups = ["reader"]
+    app.datasources.mongodb.db.sessions.update_one(
+        {"_id": ObjectId("6792392e3e28ff5364050c85")},
+        {
+            "$set": {
+                "owner_groups": ["owners"],
+                "access_groups": ["reader"],
+                "experiment_id": "p12345",
+            }
+        },
+    )
+    monkeypatch.setattr(app.messaging_service_router, "get_user_from_db", lambda *args: user)
+    response = logged_in_client.post(
+        "/api/v1/messagingServices/refreshLogbooks",
+        params={"session_id": "6792392e3e28ff5364050c85"},
+    )
+    assert response.status_code == 404
+
+
+@pytest.fixture
+def session_scilog_service(backend, monkeypatch):
+    from types import SimpleNamespace
+
+    _, app = backend
+    db = app.datasources.mongodb.db
+    session_id = ObjectId("6792392e3e28ff5364050c85")
+    db.sessions.update_one({"_id": session_id}, {"$set": {"experiment_id": "p12345"}})
+    service = {
+        "parent_id": session_id,
+        "service_type": "scilog",
+        "scope": "alignment",
+        "logbook_id": "log1",
+        "enabled": True,
+        "owner_groups": ["admin"],
+        "access_groups": ["demo"],
+    }
+    service_id = db.messaging_services.insert_one(service).inserted_id
+    monkeypatch.setattr(
+        app.datasources.scilog,
+        "fetch_logbooks_for_pgroup",
+        lambda pgroup: [SimpleNamespace(id="log1", name="Alignment")],
+    )
+    return str(service_id), service
+
+
+def test_rename_scilog_scope_shared_and_stable(logged_in_client, backend, session_scilog_service):
+    service_id, _ = session_scilog_service
+    response = logged_in_client.patch(
+        f"/api/v1/messagingServices/{service_id}", json={"scope": "optics"}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["scope"] == "optics"
+    assert response.json()["logbook_id"] == "log1"
+    response = logged_in_client.post(
+        "/api/v1/messagingServices/refreshLogbooks",
+        params={"session_id": "6792392e3e28ff5364050c85"},
+    )
+    assert response.status_code == 200
+    assert next(s for s in response.json() if s["_id"] == service_id)["scope"] == "optics"
+
+
+@pytest.mark.parametrize("scope", ["", "   ", " alignment "])
+def test_scilog_scope_rejects_blank_names(logged_in_client, session_scilog_service, scope):
+    service_id, _ = session_scilog_service
+    response = logged_in_client.patch(
+        f"/api/v1/messagingServices/{service_id}", json={"scope": scope}
+    )
+    assert response.status_code == 400
+
+
+def test_scilog_scope_duplicate_returns_conflict(logged_in_client, backend, session_scilog_service):
+    service_id, service = session_scilog_service
+    _, app = backend
+    app.datasources.mongodb.db.messaging_services.insert_one(
+        {**service, "_id": ObjectId(), "scope": "occupied"}
+    )
+    response = logged_in_client.patch(
+        f"/api/v1/messagingServices/{service_id}", json={"scope": "occupied"}
+    )
+    assert response.status_code == 409
+
+
+def test_scilog_default_scope_protected(logged_in_client, backend, session_scilog_service):
+    service_id, _ = session_scilog_service
+    _, app = backend
+    app.datasources.mongodb.db.messaging_services.update_one(
+        {"_id": ObjectId(service_id)}, {"$set": {"scope": "default"}}
+    )
+    response = logged_in_client.patch(
+        f"/api/v1/messagingServices/{service_id}", json={"scope": "renamed"}
+    )
+    assert response.status_code == 409
+
+
+def test_scilog_rejects_ineligible_logbook(logged_in_client, session_scilog_service):
+    service_id, _ = session_scilog_service
+    response = logged_in_client.patch(
+        f"/api/v1/messagingServices/{service_id}", json={"logbook_id": "foreign"}
+    )
+    assert response.status_code == 400
+
+
+def test_scilog_manual_disable_survives_refresh(logged_in_client, backend, session_scilog_service):
+    service_id, _ = session_scilog_service
+    _, app = backend
+    db = app.datasources.mongodb.db
+    db.messaging_services.update_one(
+        {"_id": ObjectId(service_id)}, {"$set": {"scilog_unavailable": True, "enabled": False}}
+    )
+    response = logged_in_client.patch(
+        f"/api/v1/messagingServices/{service_id}", json={"enabled": False}
+    )
+    assert response.status_code == 200, response.text
+    response = logged_in_client.post(
+        "/api/v1/messagingServices/refreshLogbooks",
+        params={"session_id": "6792392e3e28ff5364050c85"},
+    )
+    assert response.status_code == 200
+    assert db.messaging_services.find_one({"_id": ObjectId(service_id)})["enabled"] is False
+
+
+def test_create_scilog_validates_eligibility(logged_in_client, session_scilog_service):
+    _, service = session_scilog_service
+    payload = {
+        "parent_id": str(service["parent_id"]),
+        "service_type": "scilog",
+        "scope": "new-scope",
+        "enabled": True,
+        "logbook_id": "foreign",
+    }
+    response = logged_in_client.post("/api/v1/messagingServices", json=payload)
+    assert response.status_code == 400
+    payload["logbook_id"] = "log1"
+    response = logged_in_client.post("/api/v1/messagingServices", json=payload)
+    assert response.status_code == 200, response.text
+    assert response.json()["scope"] == "new-scope"
+
+
+def test_rename_scilog_requires_session_write(
+    logged_in_client, backend, session_scilog_service, monkeypatch
+):
+    service_id, _ = session_scilog_service
+    _, app = backend
+    user = app.datasources.mongodb.get_user_by_email("admin@bec_atlas.ch")
+    user.username = "reader"
+    user.groups = ["reader"]
+    db = app.datasources.mongodb.db
+    db.sessions.update_one(
+        {"_id": ObjectId("6792392e3e28ff5364050c85")},
+        {"$set": {"owner_groups": ["owners"], "access_groups": ["reader"]}},
+    )
+    db.messaging_services.update_one(
+        {"_id": ObjectId(service_id)},
+        {"$set": {"owner_groups": ["reader"], "access_groups": ["reader"]}},
+    )
+    monkeypatch.setattr(app.messaging_service_router, "get_user_from_db", lambda *args: user)
+    response = logged_in_client.patch(
+        f"/api/v1/messagingServices/{service_id}", json={"scope": "renamed"}
+    )
+    assert response.status_code == 404
+    assert db.messaging_services.find_one({"_id": ObjectId(service_id)})["scope"] == "alignment"
+
+
+def test_convert_service_to_scilog_validates_eligibility(
+    logged_in_client, backend, session_scilog_service
+):
+    service_id, _ = session_scilog_service
+    _, app = backend
+    app.datasources.mongodb.db.messaging_services.update_one(
+        {"_id": ObjectId(service_id)}, {"$set": {"service_type": "signal", "group_id": "group"}}
+    )
+    response = logged_in_client.patch(
+        f"/api/v1/messagingServices/{service_id}",
+        json={"service_type": "scilog", "logbook_id": "foreign"},
+    )
+    assert response.status_code == 400

@@ -131,7 +131,7 @@ class SciLogLogbookManager:
         confirmed_logbook_ids = [
             logbook_ids[scope] for scope in target_scope if scope in logbook_ids
         ]
-        return confirmed_logbook_ids if confirmed_logbook_ids else None
+        return list(dict.fromkeys(confirmed_logbook_ids)) if confirmed_logbook_ids else None
 
     @functools.lru_cache(maxsize=128)
     def fetch_logbook_by_id(self, logbook_id: str) -> scilog_models.Logbook | None:

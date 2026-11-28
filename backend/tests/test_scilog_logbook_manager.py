@@ -617,3 +617,17 @@ def test_ingest_data_file_with_dimensions(
         assert "height" in kwargs and kwargs["height"] == height
     else:
         assert "height" not in kwargs
+
+
+def test_alias_and_named_scope_deliver_once(logbook_manager, sample_deployment_info):
+    service = sample_deployment_info.messaging_services[0]
+    alias = service.model_copy(update={"id": "alias", "scope": "default"})
+    sample_deployment_info.messaging_services.append(alias)
+    message = messages.MessagingServiceMessage(
+        service_name="scilog",
+        message=[messages.MessagingServiceTextContent(content="One entry")],
+        scope=[service.scope, "default"],
+    )
+    with mock.patch.object(logbook_manager, "ingest_data") as ingest:
+        logbook_manager.process(message, sample_deployment_info)
+    ingest.assert_called_once_with(message, service.logbook_id)
