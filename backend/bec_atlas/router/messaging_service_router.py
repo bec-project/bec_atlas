@@ -8,9 +8,11 @@ from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 from scilog.models import Logbook
+from starlette.concurrency import run_in_threadpool
 
 from bec_atlas.authentication import convert_to_user, get_current_user
 from bec_atlas.datasources.endpoints import RedisAtlasEndpoints
+from bec_atlas.ingestor.scilog_session_scopes import reconcile_session_scilog_logbooks
 from bec_atlas.model.model import (
     AvailableMessagingServiceInfo,
     AvailableMessagingServiceInfoPartial,
@@ -71,12 +73,51 @@ class MessagingServiceRouter(BaseRouter):
             response_model=None,
         )
         self.router.add_api_route(
+            "/messagingServices/refreshLogbooks",
+            self.refresh_logbooks,
+            methods=["POST"],
+            description="Fetch SciLog logbooks and reconcile shared scopes for a session",
+            response_model=list[AvailableMessagingServiceInfo],
+            response_model_exclude_none=True,
+        )
+        self.router.add_api_route(
             "/messagingServices/availableLogbooks",
             self.available_logbooks,
             methods=["GET"],
             description="Get all available logbooks for the specified experiment",
             response_model=list[Logbook],
             response_model_exclude_none=True,
+        )
+
+    @convert_to_user
+    async def refresh_logbooks(
+        self, session_id: str, current_user: User = Depends(get_current_user)
+    ) -> list[AvailableMessagingServiceInfo]:
+        """Refresh eligible SciLog logbooks and publish the shared session scopes."""
+        return await run_in_threadpool(self._refresh_logbooks, session_id, current_user)
+
+    def _refresh_logbooks(
+        self, session_id: str, current_user: User
+    ) -> list[AvailableMessagingServiceInfo]:
+        if not ObjectId.is_valid(session_id):
+            raise HTTPException(status_code=400, detail="Invalid session ID")
+        query = self.db.add_user_filter(current_user, {"_id": ObjectId(session_id)}, operation="w")
+        session = self.db.find_one("sessions", query, Session)
+        if session is None:
+            raise HTTPException(status_code=404, detail="Session not found or user cannot edit it")
+        if not session.experiment_id:
+            raise HTTPException(status_code=400, detail="Session has no experiment")
+        try:
+            logbooks = self.scilog.fetch_logbooks_for_pgroup(session.experiment_id)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail="Failed to fetch SciLog logbooks") from exc
+        reconcile_session_scilog_logbooks(self.db.db, session, logbooks)
+        self._update_deployment_info(session.deployment_id)
+        return self.db.find(
+            "messaging_services",
+            {"parent_id": session.id, "service_type": "scilog"},
+            None,
+            sort=[("scope", 1), ("_id", 1)],
         )
 
     @convert_to_user
